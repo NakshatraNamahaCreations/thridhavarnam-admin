@@ -20,6 +20,22 @@ const TRACKING_POLL_MS = 60_000
 // pagination controls below the fold on common laptop heights.
 const PAGE_SIZE = 10
 
+// Forward-progress rank used to decide whether a live Shiprocket status
+// should overwrite the row's stored status locally. Matches the server's
+// STATUS_RANK in orderController — kept in sync so UI and persistence
+// agree on which transitions count as forward motion. Cancellation is
+// intentionally omitted (never auto-applied).
+const STATUS_RANK = { pending: 0, processing: 1, shipped: 2, delivered: 3 }
+
+// Throttle for the full-table background sweep. The sweep fans out one
+// Shiprocket call per non-terminal order (568 in a mature store), so
+// we don't want to re-run it on every remount — a reload, a nav back
+// to /orders, StrictMode's double-mount in dev. Module-level so it
+// survives component remounts within the same tab session.
+const FULL_SWEEP_COOLDOWN_MS = 5 * 60 * 1000
+let _lastFullSweepAt = 0
+let _fullSweepInFlight = null
+
 export default function Orders() {
   const toast = useToast()
   const [rows, setRows] = useState(null)
@@ -51,6 +67,68 @@ export default function Orders() {
     prodApi.list().then(setProds).catch(() => {})
   }, [])
 
+  // Background full-table sweep. The per-page tracking poll only touches
+  // the visible 10 orders, so chip counts only catch up as the admin
+  // paginates — on a mature store with 568 pending, Delivered showed
+  // "1" instead of its real 313 until page 59. This single background
+  // call fans out tracking for every non-terminal order via the same
+  // batched endpoint; the server persists forward-progress to the DB,
+  // and we patch local rows as the response lands so the chips tick
+  // up to reality within one round-trip.
+  //
+  // Gated by a 5-minute cooldown + an in-flight promise reused across
+  // remounts so a reload or /orders-navigation doesn't re-fire the
+  // sweep. Server-side Shiprocket cache (10 min per shipment) covers
+  // the rest.
+  useEffect(() => {
+    if (!rows || rows.length === 0) return
+    const now = Date.now()
+    if (now - _lastFullSweepAt < FULL_SWEEP_COOLDOWN_MS) return
+
+    let cancelled = false
+    const sweep = _fullSweepInFlight || (_fullSweepInFlight = api
+      .tracking() // no ids → every non-terminal order
+      .finally(() => {
+        _lastFullSweepAt = Date.now()
+        _fullSweepInFlight = null
+      })
+    )
+
+    sweep
+      .then((data) => {
+        if (cancelled) return
+        const trackingMap = data?.tracking || {}
+        setTracking((prev) => ({ ...prev, ...trackingMap }))
+        setRows((prev) => {
+          if (!prev) return prev
+          let changed = false
+          const next = prev.map((o) => {
+            const t = trackingMap[o.id]
+            if (!t?.internalStatus) return o
+            const oldRank = STATUS_RANK[o.status]
+            const newRank = STATUS_RANK[t.internalStatus]
+            if (
+              t.internalStatus !== 'cancelled' &&
+              Number.isInteger(oldRank) &&
+              Number.isInteger(newRank) &&
+              newRank > oldRank
+            ) {
+              changed = true
+              return { ...o, status: t.internalStatus }
+            }
+            return o
+          })
+          return changed ? next : prev
+        })
+      })
+      .catch((e) => console.warn('[orders] full tracking sweep failed', e?.message || e))
+
+    return () => { cancelled = true }
+    // Run exactly once after rows first loads — subsequent row changes
+    // (edits, deletes) don't need a re-sweep.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rows !== null])
+
   // Poll Shiprocket-backed tracking for the currently-visible page only.
   // Fanning out to every non-terminal order in the DB (hundreds for a
   // mature store) burns the Shiprocket rate limit on every poll and
@@ -69,22 +147,31 @@ export default function Orders() {
     return o.status || 'pending'
   }
 
+  // Chip counts use the STORED status, not the live Shiprocket one. The
+  // tracking poller only fetches live status for the currently-visible
+  // page (Shiprocket rate limits make a full-table pull risky), so a
+  // count derived from `effectiveStatus` would only grow as the admin
+  // paged through the table. Using `o.status` keeps every chip stable
+  // and page-independent — row badges still render the live status
+  // where we have it.
   const counts = useMemo(() => {
     const c = { all: rows?.length || 0 }
     STATUSES.forEach((s) => (c[s] = 0))
     rows?.forEach((o) => {
-      const s = effectiveStatus(o)
+      const s = o.status || 'pending'
       c[s] = (c[s] || 0) + 1
     })
     return c
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows, tracking])
+  }, [rows])
 
   const filtered = useMemo(() => {
     if (!rows) return []
     const needle = q.trim().toLowerCase()
     return rows.filter((o) => {
-      if (statusFilter !== 'all' && effectiveStatus(o) !== statusFilter) return false
+      // Filter on stored status so the result count matches the chip
+      // count above. Live Shiprocket status still drives the per-row
+      // badge rendering below.
+      if (statusFilter !== 'all' && (o.status || 'pending') !== statusFilter) return false
       if (!needle) return true
       // Primary haystack — the fields visible in the table row.
       const base = `${o.customer || ''} ${o.product || ''} ${o.id || ''} ${o.city || ''}`.toLowerCase()
@@ -136,10 +223,37 @@ export default function Orders() {
       try {
         const data = await api.tracking(ids)
         if (!cancelled) {
+          const trackingMap = data?.tracking || {}
           // Merge rather than replace so flipping between pages doesn't
           // flash out previously-fetched badges while the new page is
           // in flight.
-          setTracking((prev) => ({ ...prev, ...(data?.tracking || {}) }))
+          setTracking((prev) => ({ ...prev, ...trackingMap }))
+          // Mirror the server's forward-progress persist into local
+          // `rows` state. The backend writes the new status to Mongo
+          // during this same tracking call; patching rows here keeps
+          // the chip counts in sync without waiting for the next full
+          // reload. Only forward transitions (never cancellation).
+          setRows((prev) => {
+            if (!prev) return prev
+            let changed = false
+            const next = prev.map((o) => {
+              const t = trackingMap[o.id]
+              if (!t?.internalStatus) return o
+              const oldRank = STATUS_RANK[o.status]
+              const newRank = STATUS_RANK[t.internalStatus]
+              if (
+                t.internalStatus !== 'cancelled' &&
+                Number.isInteger(oldRank) &&
+                Number.isInteger(newRank) &&
+                newRank > oldRank
+              ) {
+                changed = true
+                return { ...o, status: t.internalStatus }
+              }
+              return o
+            })
+            return changed ? next : prev
+          })
         }
       } catch (e) {
         console.warn('[orders] tracking fetch failed', e?.message || e)

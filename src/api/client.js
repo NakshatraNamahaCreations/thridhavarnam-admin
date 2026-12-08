@@ -14,7 +14,26 @@ export const getToken = () => localStorage.getItem(TOKEN_KEY)
 export const setToken = (t) => localStorage.setItem(TOKEN_KEY, t)
 export const clearToken = () => localStorage.removeItem(TOKEN_KEY)
 
-async function request(path, { method = 'GET', body } = {}) {
+// Short-TTL response cache for GETs. The admin panel renders many pages
+// that pull the same lists (products, orders, categories, occasions),
+// and navigation between tabs re-mounts each page. 30s is long enough
+// to collapse the burst on login + the burst on tab-switch, short
+// enough that a stale list won't outlive the admin's attention.
+const CACHE_TTL_MS = 30_000
+const _cache = new Map() // path -> { at, data }
+// In-flight dedup — collapses concurrent callers onto one fetch promise.
+const _inflight = new Map() // path -> Promise
+
+// Writes invalidate anything under the same top-level resource. A PUT to
+// /products/SAR-1 wipes cached /products and /products/SAR-1 so the next
+// list / detail read sees fresh data. Called with the full request path.
+function invalidate(path) {
+  const root = '/' + String(path).split('?')[0].split('/').filter(Boolean)[0]
+  if (!root || root === '/') { _cache.clear(); return }
+  for (const key of _cache.keys()) if (key.startsWith(root)) _cache.delete(key)
+}
+
+async function doFetch(path, { method = 'GET', body } = {}) {
   const headers = { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
@@ -41,6 +60,27 @@ async function request(path, { method = 'GET', body } = {}) {
   }
   return data
 }
+
+async function request(path, opts = {}) {
+  const method = opts.method || 'GET'
+  if (method !== 'GET') {
+    const data = await doFetch(path, opts)
+    invalidate(path)
+    return data
+  }
+  const cached = _cache.get(path)
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data
+  const existing = _inflight.get(path)
+  if (existing) return existing
+  const p = doFetch(path, opts)
+    .then((data) => { _cache.set(path, { at: Date.now(), data }); return data })
+    .finally(() => { _inflight.delete(path) })
+  _inflight.set(path, p)
+  return p
+}
+
+// Lets callers force a refresh (e.g. after a Shiprocket tracking poll).
+export const invalidateCache = invalidate
 
 export const api = {
   get: (p) => request(p),

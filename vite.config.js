@@ -14,4 +14,21 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    // Framework deps rarely change; app code changes every deploy. Pinning
+    // react/react-dom/react-router into a stable vendor chunk means admins
+    // only re-download that ~140 KB once per framework bump, not on every
+    // product edit shipped to prod.
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+        },
+      },
+    },
+    // Raise the warning ceiling slightly — the icons file + a couple of
+    // page chunks legitimately cross the default 500 KB mark and the
+    // warning is just noise after the vendor split.
+    chunkSizeWarningLimit: 700,
+  },
 })
